@@ -1,0 +1,218 @@
+#!/usr/bin/env tclsh
+# devtcl - scaffold, test and check Tcl projects.
+#
+# Exit codes: 0 success, 1 failed tests, findings or errors, 2 bad usage.
+
+package require Tcl 8.6-
+
+namespace eval ::devtcl::app {
+    # Follow symlinks, so the script can be linked into a directory on PATH.
+    variable script [file normalize [info script]]
+    while {[file type $script] eq "link"} {
+        set script [file normalize \
+            [file join [file dirname $script] [file readlink $script]]]
+    }
+    lappend ::auto_path [file join [file dirname $script] .. lib]
+
+    variable spec {
+        name devtcl
+        description "Scaffold, test and check Tcl projects."
+        commands {
+            init {
+                description "Create a starter project"
+                positionals {{name dir help "Directory to create"}}
+            }
+            test {
+                description "Run tests/*.test.tcl with tcltest"
+                positionals {
+                    {name path required 0
+                     help "Project directory or one test file (default: .)"}
+                }
+            }
+            check {
+                description "Run static checks on .tcl files"
+                positionals {
+                    {name path required 0
+                     help "Directory or file (default: .)"}
+                }
+            }
+            version {description "Show the version"}
+        }
+    }
+
+    variable templates {
+        src/main.tcl {#!/usr/bin/env tclsh
+# Entry point. Sourcing this file only defines procs, so tests can load it.
+
+package require Tcl 8.6-
+
+# greet name
+#   Return a greeting.
+proc greet {name} {
+    return "Hello, $name!"
+}
+
+if {[info exists ::argv0]
+        && [file normalize $::argv0] eq [file normalize [info script]]} {
+    set name [lindex $::argv 0]
+    if {$name eq ""} {
+        set name world
+    }
+    puts [greet $name]
+}
+}
+        tests/main.test.tcl {package require tcltest 2.3
+namespace import ::tcltest::*
+
+set root [file dirname [file dirname [file normalize [info script]]]]
+source [file join $root src main.tcl]
+
+test greet-1.1 {greets by name} -body {
+    greet Tcl
+} -result "Hello, Tcl!"
+
+cleanupTests
+}
+        examples/hello.tcl {# Run with: tclsh examples/hello.tcl
+
+set root [file dirname [file dirname [file normalize [info script]]]]
+source [file join $root src main.tcl]
+puts [greet example]
+}
+        README.md {# @NAME@
+
+Run the program:
+
+    tclsh src/main.tcl
+
+Run the tests and static checks:
+
+    devtcl test
+    devtcl check
+}
+        .gitignore {.env
+*.log
+*.tmp
+}
+    }
+}
+
+package require devtcl
+
+# init dir
+#   Scaffold a starter project. Never overwrites an existing file.
+proc ::devtcl::app::init {dir} {
+    variable templates
+    foreach path [dict keys $templates] {
+        if {[file exists [file join $dir $path]]} {
+            error "refusing to overwrite \"[file join $dir $path]\""
+        }
+    }
+    set name [file tail [file normalize $dir]]
+    dict for {path content} $templates {
+        ::devtcl::result::write_file [file join $dir $path] \
+            [string map [list @NAME@ $name] $content]
+        puts "created [file join $dir $path]"
+    }
+    return 0
+}
+
+# test path
+#   Run each test file in its own process and print a summary. A file fails
+#   when a test fails, when it crashes, or when it prints no tcltest summary.
+proc ::devtcl::app::test {path} {
+    if {[file isfile $path]} {
+        set files [list $path]
+    } else {
+        set files [lsort [glob -nocomplain -types f \
+            -directory [file join $path tests] *.test.tcl]]
+    }
+    if {[llength $files] == 0} {
+        error "no test files found: expected\
+            [file join $path tests *.test.tcl]"
+    }
+    set summary_re {Total\s+(\d+)\s+Passed\s+(\d+)\s+Skipped\s+(\d+)\s+Failed\s+(\d+)}
+    lassign {0 0 0 0} passed skipped failed broken
+    foreach file $files {
+        set crashed [catch {
+            exec [info nameofexecutable] [file normalize $file] 2>@1
+        } output]
+        set summary [lrange [regexp -all -inline $summary_re $output] end-4 end]
+        if {[llength $summary] == 0} {
+            set crashed 1
+            set summary {{} 0 0 0 0}
+        }
+        lassign $summary -> total file_passed file_skipped file_failed
+        incr passed $file_passed
+        incr skipped $file_skipped
+        incr failed $file_failed
+        if {$crashed || $file_failed} {
+            incr broken
+            puts "FAIL  [file tail $file]"
+            puts $output
+        } else {
+            puts "ok    [file tail $file] ($file_passed passed)"
+        }
+    }
+    puts "\n[llength $files] files: $passed passed, $failed failed,\
+        $skipped skipped"
+    if {$broken} {
+        puts "$broken of [llength $files] files failed"
+    }
+    return [expr {$broken > 0}]
+}
+
+# check path
+#   Print findings as file:line: [rule] message.
+proc ::devtcl::app::check {path} {
+    set files [::devtcl::check::find_files $path]
+    set count 0
+    foreach file $files {
+        foreach finding [::devtcl::check::check_file $file] {
+            lassign $finding line rule message
+            puts "$file:$line: \[$rule\] $message"
+            incr count
+        }
+    }
+    puts "[llength $files] files checked, $count problems"
+    return [expr {$count > 0}]
+}
+
+# main argv
+#   Dispatch a command and return the process exit code.
+proc ::devtcl::app::main {argv} {
+    variable spec
+    try {
+        set parsed [::devtcl::cli::parse $spec $argv]
+    } trap {DEVTCL CLI USAGE} message {
+        puts stderr "error: $message\nRun \"devtcl --help\" for usage."
+        return 2
+    }
+    set command [dict get $parsed command]
+    if {[dict get $parsed help]} {
+        puts [::devtcl::cli::help $spec $command]
+        return 0
+    }
+    set path [lindex [dict get $parsed args] 0]
+    if {$path eq ""} {
+        set path .
+    }
+    try {
+        switch -- $command {
+            init { return [init $path] }
+            test { return [test $path] }
+            check { return [check $path] }
+            version {
+                puts "devtcl $::devtcl::version"
+                return 0
+            }
+        }
+    } on error {message} {
+        puts stderr [::devtcl::result::format_error $message]
+        return 1
+    }
+    puts stderr [::devtcl::cli::help $spec]
+    return 2
+}
+
+exit [::devtcl::app::main $::argv]
