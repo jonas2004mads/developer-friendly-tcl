@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Tcl 8.6
+            os: ubuntu-latest
+            install: sudo apt-get update && sudo apt-get install -y tcl8.6
+            tclsh: tclsh8.6
+          - name: Tcl 9
+            os: macos-latest
+            install: brew install tcl-tk
+            tclsh: $(brew --prefix tcl-tk)/bin/tclsh
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Tcl
+        run: ${{ matrix.install }}
+      - name: Show the Tcl version
+        run: echo 'puts [info patchlevel]' | "${{ matrix.tclsh }}"
+      - name: Run tests
+        run: '"${{ matrix.tclsh }}" bin/devtcl test'
+      - name: Run static checks
+        run: |
+          "${{ matrix.tclsh }}" bin/devtcl check
+          "${{ matrix.tclsh }}" bin/devtcl check bin/devtcl
